@@ -31,3 +31,6 @@ declare module "qrcode" {
 
 /** 构建时由 vite.config.ts 注入（APP_VERSION 环境变量） */
 declare const __APP_VERSION__: string;
+
+/** 构建时由 vite.config.ts 注入：是否记录全量请求日志（VITE_DEBUG_LOG=1） */
+declare const __DEBUG_LOG__: boolean;

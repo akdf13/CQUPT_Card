@@ -15,11 +15,15 @@ if (APK) process.env.VITE_DIRECT = "1";
 // 版本号由构建时注入，避免「我的」页写的版本和 APK 的 versionName 各维护一份
 const APP_VERSION = process.env.APP_VERSION || "dev";
 
+// 带详细日志的诊断版：记录每一次网关请求（含成功的），用于线上排查
+const DEBUG_LOG = process.env.VITE_DEBUG_LOG === "1";
+
 export default defineConfig({
   // 相对路径：APK 里页面从 file:///android_asset/www/index.html 起，绝对路径会失效
   base: "./",
   define: {
     __APP_VERSION__: JSON.stringify(APP_VERSION),
+    __DEBUG_LOG__: JSON.stringify(DEBUG_LOG),
   },
   plugins: [vue()],
   server: {

@@ -128,6 +128,13 @@ const backendApi = {
     api<{ sid: string; user: SessionUser }>("/api/auth/login", { method: "POST", body: { userno, password } }),
   logout: () => api("/api/auth/logout", { method: "POST" }),
   me: () => api<SessionUser>("/api/me"),
+  /** 会话存活情况（仅直连形态有意义，网页形态返回 null） */
+  sessionInfo: (): Promise<{
+    loginAt: number;
+    relogins: number;
+    lastReloginAt: number | null;
+    ageMin: number;
+  } | null> => Promise.resolve(null),
   home: () => api<HomeData>("/api/home"),
   balance: () => api<Balance>("/api/balance"),
   card: () => api<any>("/api/card"),

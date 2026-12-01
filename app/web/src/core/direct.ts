@@ -47,6 +47,9 @@ type Session = {
   avatar: string | null;
   itemlist: any[];
   loginAt: number;
+  /** 自动续期（换票）次数与最后一次的时间，用于诊断会话存活情况 */
+  relogins?: number;
+  lastReloginAt?: number | null;
 };
 
 let session: Session | null = null;
@@ -103,9 +106,17 @@ async function rawLogin(userno: string, password: string): Promise<Session> {
     { way: "uuid", uuid },
   );
 
-  if (res?.status !== 0) throw new UpstreamError(res?.message || "统一认证码或密码不正确", "LOGIN_FAIL");
+  // 密码错 / 账号被锁：学校登录失败有计数（错 3 次锁 10 分钟），
+  // 所以立刻丢掉本机这份凭据，避免下次冷启动又拿同一个错密码去撞一次计数。
+  if (res?.status !== 0) {
+    saveSession(null);
+    throw new UpstreamError(res?.message || "统一认证码或密码不正确", "LOGIN_FAIL");
+  }
   const item = res.item;
-  if (!item?.tokenId) throw new UpstreamError(res?.message || "登录失败，请稍后重试", "LOGIN_FAIL");
+  if (!item?.tokenId) {
+    saveSession(null);
+    throw new UpstreamError(res?.message || "登录失败，请稍后重试", "LOGIN_FAIL");
+  }
 
   const emp = item.empvo || {};
   const s: Session = {
@@ -137,7 +148,14 @@ async function rawLogin(userno: string, password: string): Promise<Session> {
 function isStale(e: unknown): boolean {
   const msg = (e as Error)?.message || "";
   const code = (e as UpstreamError)?.code || "";
+  // 502/503 是网关整体不可用，换票没用，还会白顶掉其它设备的会话；
+  // 只有「HTTP 2xx 却拿不到 JSON」才可能是会话层拦截，值得换一次票再试。
+  if (code === "BAD_RESPONSE") {
+    const st = (e as UpstreamError)?.status ?? 0;
+    return st >= 200 && st < 300;
+  }
   return (
+    code === "SESSION_EXPIRED" ||
     code === "NO_TOKEN" ||
     msg.includes("重新登录") ||
     msg.includes("其它设备") ||
@@ -155,6 +173,9 @@ function reloginOnce(s: Session): Promise<Session> {
   if (!refreshing) {
     refreshing = rawLogin(s.userno, s.password)
       .then((fresh) => {
+        // 续期计数跟着走，方便在「关于」里看会话活了多久、换过几次票
+        fresh.relogins = (s.relogins || 0) + 1;
+        fresh.lastReloginAt = Date.now();
         saveSession(fresh);
         return fresh;
       })
@@ -770,6 +791,19 @@ export const Direct = {
   },
 
   home,
+  /** 会话存活情况：登录时间、换票次数、最近一次换票时间。
+   *  必须是 async —— backendApi 那边返回 Promise，MeView 里用的是 `.then()`，
+   *  同步返回对象会让 `.then is not a function` 被 catch 吞掉，会话块永远不显示。 */
+  async sessionInfo() {
+    const s = loadSession();
+    if (!s) return null;
+    return {
+      loginAt: s.loginAt,
+      relogins: s.relogins || 0,
+      lastReloginAt: s.lastReloginAt ?? null,
+      ageMin: Math.round((Date.now() - s.loginAt) / 60000),
+    };
+  },
   async balance(): Promise<Balance> {
     return balance(needSession());
   },

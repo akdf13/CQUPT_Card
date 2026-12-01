@@ -1,13 +1,13 @@
 <script setup lang="ts">
 // 构建时注入（见 vite.config.ts 的 define）
 const appVersion = __APP_VERSION__;
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onActivated, onMounted, onUnmounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import Icon from "../components/Icon.vue";
 import Sheet from "../components/Sheet.vue";
 import { Api } from "../api";
 import { state, doLogout, refreshBalance, toast, toastError, money, moneyOrDash } from "../store";
-import { badResponses, clearBadResponses } from "../core/upstream";
+import { badResponses, clearBadResponses, reqLogs, clearReqLogs, type ReqRecord } from "../core/upstream";
 
 const router = useRouter();
 defineOptions({ name: "MeView" });
@@ -76,6 +76,17 @@ function onDocDown(e: PointerEvent) {
 
 /** 「学校系统返回格式异常」的现场留档：有记录时在关于面板里露出，点一下就能复制给作者 */
 const badLog = ref<ReturnType<typeof badResponses>>([]);
+const sess = ref<Awaited<ReturnType<typeof Api.sessionInfo>>>(null);
+
+/** 「3 小时 20 分」这种可读时长 */
+const sessAge = computed(() => {
+  const m = sess.value?.ageMin ?? 0;
+  if (m < 1) return "不到 1 分钟";
+  if (m < 60) return `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  return r ? `${h} 小时 ${r} 分` : `${h} 小时`;
+});
 
 async function copyBadLog() {
   const text = JSON.stringify(badResponses(), null, 2);
@@ -93,11 +104,52 @@ async function clearLog() {
   toast("已清空诊断记录");
 }
 
+/* -------------------------------------------------- 请求日志（仅 debug 版） */
+
+/** 只有 `VITE_DEBUG_LOG=1` 构建的版本才会写入，见 core/upstream.ts 的 recordReq */
+const DEBUG = __DEBUG_LOG__;
+const reqLog = ref<ReqRecord[]>([]);
+/** 失败次数，列表里标红用 */
+const reqFail = computed(() => reqLog.value.filter((r) => !r.ok).length);
+
+function loadDiag() {
+  badLog.value = badResponses();
+  reqLog.value = reqLogs();
+  Api.sessionInfo()
+    .then((v) => (sess.value = v))
+    .catch(() => {});
+}
+
+async function copyReqLog() {
+  const text = JSON.stringify(reqLogs(), null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制请求日志，可发给作者", "success");
+  } catch {
+    toast("复制失败，请截图本页");
+  }
+}
+
+function clearReq() {
+  clearReqLogs();
+  reqLog.value = [];
+  toast("已清空请求日志");
+}
+
+/** 时间戳 → "12-01 17:23:45" */
+function hhmmss(at: number) {
+  const d = new Date(at);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 onMounted(() => {
   refreshBalance(true).catch(() => {});
-  badLog.value = badResponses();
+  loadDiag();
   document.addEventListener("pointerdown", onDocDown);
 });
+// KeepAlive 下 onMounted 只跑一次，切回来时要重新读会话与日志
+onActivated(loadDiag);
 onUnmounted(() => document.removeEventListener("pointerdown", onDocDown));
 </script>
 
@@ -207,6 +259,14 @@ onUnmounted(() => document.removeEventListener("pointerdown", onDocDown));
           </button>
         </div>
 
+        <div v-if="sess" class="maker sess">
+          <span class="maker-label">会话</span>
+          <p class="sess-line">
+            已登录 {{ sessAge }}<template v-if="sess.relogins">，期间自动续期 {{ sess.relogins }} 次</template>
+          </p>
+          <p class="sess-hint">登录票据由学校系统发放，过期后本机会自动换新，无需重新输入密码。</p>
+        </div>
+
         <div v-if="badLog.length" class="maker diag">
           <span class="maker-label">诊断（最近 {{ badLog.length }} 次异常响应）</span>
           <button class="maker-row" @click="copyBadLog">
@@ -217,6 +277,32 @@ onUnmounted(() => document.removeEventListener("pointerdown", onDocDown));
             <Icon name="x" :size="15" />
             <span>清空记录</span>
           </button>
+        </div>
+
+        <!-- 仅带详细日志的构建才有（VITE_DEBUG_LOG=1），正常版这一段被摇掉 -->
+        <div v-if="reqLog.length" class="maker req">
+          <span class="maker-label">
+            请求日志<template v-if="DEBUG"> · debug</template>（最近 {{ reqLog.length }} 条<template v-if="reqFail">，{{ reqFail }} 条失败</template>）
+          </span>
+          <p v-if="!reqLog.length" class="sess-hint">还没有记录。正常用几分钟后再回来看。</p>
+          <template v-else>
+            <ul class="req-list">
+              <li v-for="(r, i) in reqLog.slice(-12).reverse()" :key="i" :class="{ bad: !r.ok }">
+                <span class="req-t">{{ hhmmss(r.at) }}</span>
+                <span class="req-a">{{ r.action }}</span>
+                <span class="req-m">{{ r.ms }}ms</span>
+                <span class="req-s">{{ r.ok ? r.status : r.code || r.status }}</span>
+              </li>
+            </ul>
+            <button class="maker-row" @click="copyReqLog">
+              <Icon name="info" :size="15" />
+              <span>复制完整日志</span>
+            </button>
+            <button class="maker-row" @click="clearReq">
+              <Icon name="x" :size="15" />
+              <span>清空日志</span>
+            </button>
+          </template>
         </div>
       </div>
     </Sheet>
@@ -408,11 +494,20 @@ onUnmounted(() => document.removeEventListener("pointerdown", onDocDown));
   font-size: 11px;
   color: var(--text-tertiary);
 }
+.maker-tag {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .maker-ver {
+  flex: none;
   margin-left: auto;
   font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--text-tertiary);
 }
 .lede {
@@ -433,6 +528,53 @@ onUnmounted(() => document.removeEventListener("pointerdown", onDocDown));
   font-size: 11px;
   font-weight: 500;
   color: var(--text-tertiary);
+}
+.sess-line {
+  margin: 6px 0 0;
+  font-size: var(--fs-body);
+  color: var(--text-primary);
+}
+.sess-hint {
+  margin: 4px 0 0;
+  font-size: var(--fs-body-s);
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+.req-list {
+  margin: 6px 0 2px;
+  padding: 0;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+.req-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+}
+.req-list li.bad {
+  color: var(--danger-600);
+}
+.req-t {
+  flex: none;
+  opacity: 0.75;
+}
+.req-a {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-m,
+.req-s {
+  flex: none;
+}
+.req-s {
+  min-width: 54px;
+  text-align: right;
 }
 .maker-row {
   display: flex;

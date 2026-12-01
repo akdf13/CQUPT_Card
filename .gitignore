@@ -44,3 +44,8 @@ shots/
 
 # ---- 本地存档（Release 文案等） ----
 backups/
+
+# ---- 本地探测脚本与实验日志：含真实 token / 学号，不入库 ----
+app/server/token-ttl*
+app/server/probe-*.mjs
+app/server/reconcile.mjs

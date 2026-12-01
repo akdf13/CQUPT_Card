@@ -32,24 +32,55 @@ export class UpstreamError extends Error {
   code: string;
   /** 服务端原始响应片段，出「格式异常」时把它一起带出来，方便定位是网关换了结构还是被中间设备改写 */
   raw?: string;
-  constructor(message: string, code = "UPSTREAM", raw?: string) {
+  /** HTTP 状态码（0 = 连接层失败）。502/503 这类要区分对待：是网关挂了，不是会话过期 */
+  status?: number;
+  constructor(message: string, code = "UPSTREAM", raw?: string, status?: number) {
     super(message);
     this.name = "UpstreamError";
     this.code = code;
     this.raw = raw;
+    this.status = status;
   }
 }
 
 /** 最近 20 次「非预期响应」留档，排查用（localStorage，不上传） */
 const BAD_LOG_KEY = "cqupt.badResponses";
+
+/** 5xx 说明网关整体不可用，多等一会儿再试；普通抖动按短退避 */
+function backoff(e: unknown, i: number, base: number): number {
+  const st = (e as UpstreamError)?.status ?? 0;
+  return (st >= 500 ? Math.max(base, 1200) : base) * (i + 1);
+}
+
 interface BadRecord {
   at: number;
   action: string;
   status: number;
   len: number;
   head: string;
+  /** 响应头摘要（server / via / content-type …），用来判断 502 是谁给的 */
+  hdr?: string;
+  /** 这次请求花了多少毫秒：瞬间失败=近端拒绝，几秒=远端超时 */
+  ms?: number;
 }
-function recordBad(action: string, status: number, text: string) {
+/**
+ * 从原始响应头里挑出能判断「502 是谁给的」的几个字段。
+ * 学校反代给的 502 通常带 Server: nginx/Tomcat；代理链路给的往往只有 Via / 无 Server。
+ */
+function pickHeaders(raw: string): string {
+  if (!raw) return "";
+  const keep = ["server", "via", "x-cache", "content-type", "x-powered-by", "cf-ray", "date"];
+  const out: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i <= 0) continue;
+    const k = line.slice(0, i).trim().toLowerCase();
+    if (keep.includes(k)) out.push(`${k}=${line.slice(i + 1).trim()}`);
+  }
+  return out.join("; ").slice(0, 200);
+}
+
+function recordBad(action: string, status: number, text: string, hdr?: string, ms?: number) {
   try {
     const list: BadRecord[] = JSON.parse(localStorage.getItem(BAD_LOG_KEY) || "[]");
     list.unshift({
@@ -58,6 +89,8 @@ function recordBad(action: string, status: number, text: string) {
       status,
       len: text.length,
       head: text.slice(0, 300),
+      hdr: pickHeaders(hdr || ""),
+      ms,
     });
     localStorage.setItem(BAD_LOG_KEY, JSON.stringify(list.slice(0, 20)));
   } catch {
@@ -74,6 +107,65 @@ export function badResponses(): BadRecord[] {
 export function clearBadResponses() {
   try {
     localStorage.removeItem(BAD_LOG_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/* ------------------------------------------------ 全量请求日志（仅 debug 构建） */
+
+/**
+ * 正常版本不记录 —— 每条请求都写一次 localStorage 会拖慢首屏。
+ * 用 `VITE_DEBUG_LOG=1` 构建的版本才会打开，见 vite.config.ts 的 __DEBUG_LOG__。
+ */
+const REQ_LOG_KEY = "cqupt.reqLogs";
+const REQ_LOG_MAX = 200;
+/** 普通版只记录失败或慢于该阈值的请求 */
+const REQ_SLOW_MS = 1500;
+const REQ_LOG_MAX_LITE = 50;
+
+export interface ReqRecord {
+  at: number;
+  action: string;
+  status: number;
+  ms: number;
+  len: number;
+  ok: boolean;
+  /** 失败时的错误码：BAD_RESPONSE / TIMEOUT / NETWORK / SESSION_EXPIRED … */
+  code?: string;
+  /** 失败时的文案（截断到 120 字） */
+  msg?: string;
+}
+
+function readReqLogs(): ReqRecord[] {
+  try {
+    return JSON.parse(localStorage.getItem(REQ_LOG_KEY) || "[]") as ReqRecord[];
+  } catch {
+    return [];
+  }
+}
+
+export function recordReq(r: ReqRecord) {
+  // 普通版：只留「失败」与「慢于 1.5 秒」的请求，50 条；debug 版全量 200 条。
+  if (!__DEBUG_LOG__ && r.ok && r.ms < REQ_SLOW_MS) return;
+  const max = __DEBUG_LOG__ ? REQ_LOG_MAX : REQ_LOG_MAX_LITE;
+  try {
+    const list = readReqLogs();
+    list.push(r);
+    if (list.length > max) list.splice(0, list.length - max);
+    localStorage.setItem(REQ_LOG_KEY, JSON.stringify(list));
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+export function reqLogs(): ReqRecord[] {
+  return readReqLogs();
+}
+
+export function clearReqLogs() {
+  try {
+    localStorage.removeItem(REQ_LOG_KEY);
   } catch {
     /* ignore */
   }
@@ -152,9 +244,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function request(
   url: string,
   init: { method?: string; body?: string; timeout?: number; arraybuffer?: boolean },
-): Promise<{ text: string; buffer: ArrayBuffer | null; status: number }> {
+): Promise<{ text: string; buffer: ArrayBuffer | null; status: number; headers: string; ms: number }> {
   const { method = "POST", body = "", timeout = 15000, arraybuffer = false } = init;
   return new Promise((resolve, reject) => {
+    const t0 = Date.now();
     const xhr = new XMLHttpRequest();
     xhr.open(method, url, true);
     xhr.timeout = timeout;
@@ -168,7 +261,7 @@ function request(
         if (!arraybuffer && declared > 0 && text.length > 0) {
           const actual = new TextEncoder().encode(text).length;
           if (Math.abs(actual - declared) > 2) {
-            recordBad(`${url.split("!").pop()}(truncated)`, xhr.status, `declared=${declared} actual=${actual}`);
+            recordBad(`${url.split("!").pop()}(truncated)`, xhr.status, `declared=${declared} actual=${actual}`, xhr.getAllResponseHeaders());
             reject(
               new UpstreamError(
                 `学校系统返回不完整（${actual}/${declared} 字节）`,
@@ -183,17 +276,19 @@ function request(
           text,
           buffer: arraybuffer ? (xhr.response as ArrayBuffer) : null,
           status: xhr.status,
+          headers: xhr.getAllResponseHeaders(),
+          ms: Date.now() - t0,
         });
       } else {
-        const body = arraybuffer ? "" : xhr.responseText || "";
-        recordBad(`${url.split("!").pop()}`, xhr.status, body);
-        reject(
-          new UpstreamError(
-            `学校系统返回异常（HTTP ${xhr.status}）`,
-            "HTTP_ERROR",
-            body.slice(0, 300),
-          ),
-        );
+        // 4xx/5xx 不在这里抛：交给 parseOuter 统一分类。
+        // 曾经在这里直接抛「学校系统返回异常（HTTP 502）」，把 502 的友好文案挡在了外面。
+        resolve({
+          text: arraybuffer ? "" : xhr.responseText || "",
+          buffer: null,
+          status: xhr.status,
+          headers: xhr.getAllResponseHeaders(),
+          ms: Date.now() - t0,
+        });
       }
     };
     xhr.onerror = () =>
@@ -214,18 +309,24 @@ function form(obj: Record<string, unknown>): string {
 }
 
 /** 把网关返回的 `[{IS_SUCCESS,DATA,MSG}]` 拆出来；不是 JSON 就留档并抛 BAD_RESPONSE */
-function parseOuter(text: string, action: string, status: number) {
+function parseOuter(text: string, action: string, status: number, headers = "", ms?: number) {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    recordBad(action, status, text);
+    recordBad(action, status, text, headers, ms);
     const brief = text.trim().replace(/\s+/g, " ").slice(0, 60);
-    throw new UpstreamError(
-      `学校系统返回了非预期内容（HTTP ${status} · ${text.length} 字节${brief ? ` · ${brief}` : ""}）`,
-      "BAD_RESPONSE",
-      text.slice(0, 300),
-    );
+    // 502/503/504 是网关或后端整体不可用（实测真机上出现的「格式异常」全是 502 + 0 字节），
+    // 跟会话无关，文案要说人话，别让用户以为是登录过期。
+    const msg =
+      status === 502 || status === 503 || status === 504
+        ? `学校系统暂时不可用（HTTP ${status}），请稍后重试`
+        : status >= 500
+          ? `学校系统出错了（HTTP ${status}），请稍后重试`
+          : status === 0
+            ? "连不上学校系统，请检查网络后重试"
+            : `学校系统返回了非预期内容（HTTP ${status} · ${text.length} 字节${brief ? ` · ${brief}` : ""}）`;
+    throw new UpstreamError(msg, "BAD_RESPONSE", text.slice(0, 300), status);
   }
   return (Array.isArray(parsed) ? parsed[0] : parsed) as { IS_SUCCESS?: string; DATA?: string; MSG?: string };
 }
@@ -234,7 +335,7 @@ function parseOuter(text: string, action: string, status: number) {
 export async function newUuid(): Promise<string> {
   const attempt = async () => {
     const res = await request(NEWID, { body: form({ TIMESTAMP: Date.now() }), timeout: 10000 });
-    const head = parseOuter(res.text, "newid", res.status);
+    const head = parseOuter(res.text, "newid", res.status, res.headers, res.ms);
     if (!head || head.IS_SUCCESS !== "T" || !head.DATA) {
       throw new UpstreamError(head?.MSG || "获取会话标识失败", "NEWID_FAIL", res.text.slice(0, 300));
     }
@@ -249,7 +350,7 @@ export async function newUuid(): Promise<string> {
       const code = (e as UpstreamError).code;
       const retryable = code === "BAD_RESPONSE" || code === "NETWORK" || code === "TIMEOUT";
       if (!retryable || i === 2) throw e;
-      await sleep(300 * (i + 1));
+      await sleep(backoff(e, i, 300));
     }
   }
   throw lastErr;
@@ -309,12 +410,30 @@ export async function call(service: string, params: Params = {}, opts: CallOpts 
    */
   const attempt = async () => {
     const res = await request(GATEWAY, { body: form(body), timeout });
-    const head = parseOuter(res.text, service, res.status);
-    if (!head || head.IS_SUCCESS !== "T" || !head.DATA) {
-      throw new UpstreamError(head?.MSG || "学校系统拒绝了这次请求", "UPSTREAM_REJECT", res.text.slice(0, 300));
+    const head = parseOuter(res.text, service, res.status, res.headers, res.ms);
+    const mark = String(head?.IS_SUCCESS ?? "");
+    // 网关的 IS_SUCCESS 是三态：T 成功 / D 会话失效 / F 拒绝。
+    // D 在业务逻辑之前就返回（没有副作用），所以值得换票重试；F 重试也没用。
+    if (mark === "D") {
+      throw new UpstreamError(
+        head?.MSG || "登录状态已失效，请重新登录",
+        "SESSION_EXPIRED",
+        res.text.slice(0, 300),
+        res.status,
+      );
+    }
+    if (mark !== "T" || !head.DATA) {
+      throw new UpstreamError(
+        head?.MSG || "学校系统拒绝了这次请求",
+        "UPSTREAM_REJECT",
+        res.text.slice(0, 300),
+        res.status,
+      );
     }
     try {
-      return JSON.parse(decrypt(head.DATA));
+      const out = JSON.parse(decrypt(head.DATA));
+      recordReq({ at: Date.now() - res.ms, action: service, status: res.status, ms: res.ms, len: res.text.length, ok: true });
+      return out;
     } catch {
       recordBad(`${service}(decrypt)`, res.status, String(head.DATA).slice(0, 300));
       throw new UpstreamError("响应解密失败", "BAD_PAYLOAD", String(head.DATA).slice(0, 300));
@@ -325,14 +444,25 @@ export async function call(service: string, params: Params = {}, opts: CallOpts 
   // 这层比上游的 timeout(15s) 更早生效，用户基本感知不到。
   let lastErr: unknown;
   for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
     try {
       return await attempt();
     } catch (e) {
       lastErr = e;
       const code = (e as UpstreamError).code;
+      recordReq({
+        at: t0,
+        action: service,
+        status: (e as UpstreamError)?.status ?? 0,
+        ms: Date.now() - t0,
+        len: String((e as UpstreamError)?.raw ?? "").length,
+        ok: false,
+        code,
+        msg: String((e as Error)?.message ?? e).slice(0, 120),
+      });
       const retryable = code === "BAD_RESPONSE" || code === "NETWORK" || code === "TIMEOUT";
       if (!retryable || i === 2) throw e;
-      await sleep(350 * (i + 1));
+      await sleep(backoff(e, i, 350));
     }
   }
   throw lastErr;
